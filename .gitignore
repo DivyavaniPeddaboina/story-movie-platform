@@ -29,3 +29,10 @@ output/
 Thumbs.db
 .vscode/
 .idea/
+
+.env.*
+!.env.example
+generated_media/
+.voice-*/
+.voice-lock/
+*.mp3.tmp

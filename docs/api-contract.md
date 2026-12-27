@@ -159,3 +159,84 @@ To keep characters visually consistent without repeating full physical descripti
 | `image_prompt` | Text | Prompt sent to the image generator |
 | `image_url` | String (Nullable) | Generated image URL |
 | `audio_url` | String (Nullable) | Generated TTS audio URL |
+
+## 4. AI-2 internal voice generation (implemented, no REST changes)
+
+Call `await generate_voiceovers(screenplay, story_id, config=None, provider=None)`.
+The first argument is the validated AI-1 Screenplay from section 2, including
+title, character sheet and exactly three chronological scenes. Only the trimmed
+scene narration goes to speech synthesis. Order determines filenames.
+`await generate_scene_audio(scene, story_id, config=None, provider=None)`
+accepts one such Scene and returns one SceneAudio.
+
+### Example Screenplay input
+
+```json
+{
+  "title": "Harbor Lights",
+  "character_sheet": [],
+  "scenes": [
+    {"scene_order": 1, "character_ids": [], "narration_text": "At dusk, a tiny lighthouse blinked awake.", "image_prompt": "Lighthouse at dusk"},
+    {"scene_order": 2, "character_ids": [], "narration_text": "Its golden beam swept across the silent bay.", "image_prompt": "Light on the water"},
+    {"scene_order": 3, "character_ids": [], "narration_text": "By sunrise, every little boat was home.", "image_prompt": "Boats in the harbor"}
+  ]
+}
+```
+
+### VoiceGenerationResult for story_001 (illustrative timings)
+
+```json
+{
+  "story_id": "story_001",
+  "provider": "edge_tts",
+  "voice": "en-IN-PrabhatNeural",
+  "scenes": [
+    {"scene_order": 1, "audio_path": "generated_media/story_001/audio/scene_01.mp3", "duration_seconds": 3.5},
+    {"scene_order": 2, "audio_path": "generated_media/story_001/audio/scene_02.mp3", "duration_seconds": 4.25},
+    {"scene_order": 3, "audio_path": "generated_media/story_001/audio/scene_03.mp3", "duration_seconds": 3.75}
+  ],
+  "total_duration_seconds": 11.5
+}
+```
+
+Each SceneAudio has a sequential integer order, slash-separated local path
+and finite positive MP3 duration in seconds. Both `model_dump()` and
+`model_dump_json()` include the computed sum. A future renderer can join
+images by order and place each clip at the sum of preceding durations.
+Transitions, pauses and encoder padding may affect final video timing.
+
+### Settings
+
+VoiceConfig keyword arguments override corresponding environment variables
+individually. Missing settings use the defaults below. The existing AI-1 import
+loads dotenv. Invalid settings raise Pydantic ValidationError before synthesis.
+
+| Keyword | Environment | Default | Accepted |
+|---|---|---|---|
+| provider | TTS_PROVIDER | edge_tts | edge_tts |
+| voice | TTS_VOICE | en-IN-PrabhatNeural | nonblank, availability checked by service |
+| rate | TTS_RATE | -10% | signed integer percent |
+| volume | TTS_VOLUME | +0% | signed integer percent |
+| pitch | TTS_PITCH | +0Hz | signed integer Hz |
+| audio_format | TTS_AUDIO_FORMAT | mp3 | mp3 |
+| max_attempts | TTS_MAX_ATTEMPTS | 3 | 1 to 5 including first attempt |
+| timeout_seconds | TTS_TIMEOUT_SECONDS | 60 | finite, above 0 through 120 |
+| max_concurrency | TTS_MAX_CONCURRENCY | 2 | 1 to 3 per call |
+| retry_base_delay | TTS_RETRY_BASE_DELAY | 1 | positive seconds up to maximum |
+| retry_max_delay | TTS_RETRY_MAX_DELAY | 15 | positive seconds through 30 |
+| media_root | MEDIA_ROOT | generated_media | trusted nonempty path |
+
+The limits bound waiting and avoid scheduling more parallel work than V1 scenes.
+Use opaque IDs of 1 to 128 ASCII letters, digits, underscores or hyphens.
+Windows device names are reserved. Relative roots resolve from the working
+directory. Absolute roots and roots containing parent segments are omitted from
+audio_path, so resolve those paths against MEDIA_ROOT. Keep custom roots private
+and outside version control.
+
+### Failures and regeneration
+
+VoiceGenerationError.category is invalid_input, collision, storage, invalid_audio,
+timeout, transient, provider or internal. Cancellation propagates as CancelledError.
+A failed batch returns no partial result. Valid scenes already published remain
+on disk. Retry with a fresh ID or generate only missing scenes individually.
+Existing files are never replaced. See architecture.md for locking and retries.
