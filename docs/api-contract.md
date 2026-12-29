@@ -240,3 +240,127 @@ timeout, transient, provider or internal. Cancellation propagates as CancelledEr
 A failed batch returns no partial result. Valid scenes already published remain
 on disk. Retry with a fresh ID or generate only missing scenes individually.
 Existing files are never replaced. See architecture.md for locking and retries.
+
+## 5. AI-3 internal image generation (implemented)
+
+The public coroutines in `ai-pipeline/image_generator.py` accept the section 2
+Screenplay or one Scene and its full character sheet. The Harbor Lights input
+in section 4 is valid as written. These functions have no REST or database side effects.
+
+```python
+result = await generate_images(screenplay, story_id, config=None, provider=None)
+image = await generate_scene_image(scene, character_sheet, story_id, config=None, provider=None)
+```
+
+### ImageConfig
+
+Explicit keywords win over matching environment values, then defaults.
+Use the uppercase keyword prefixed with IMAGE_ except for MEDIA_ROOT.
+The existing AI-1 dotenv loader supplies project values. Invalid settings
+raise Pydantic ValidationError. Never forward raw validation details to logs.
+
+| Keyword | Default | Validation |
+|---|---|---|
+| provider | cloudflare | only configured adapter |
+| model | @cf/black-forest-labs/flux-1-schnell | exact allowlist |
+| steps | 4 | integer 1 through 8 |
+| output_format | JPEG | JPEG only |
+| timeout_seconds | 60 | positive through 120 |
+| max_attempts | 2 | 1 through 5 per scene |
+| max_concurrency | 2 | 1 through 3 per operation |
+| retry_base_delay | 1 | positive through retry_max_delay |
+| retry_max_delay | 15 | positive through 30 seconds |
+| media_root | generated_media | trusted nonblank directory |
+| max_prompt_length | 2048 | 1 through 2048 characters |
+| estimated_neurons_per_request | 172.8 | positive through one billion, planning only |
+| max_attempts_per_story | 6 | 1 through 15 per invocation |
+| art_direction | DIRECTION in image_generator.py | nonblank through 2048 characters |
+
+The immutable direction specifies cinematic 2D anime, refined linework,
+soft cel shading, natural proportions, detailed environments, consistent lighting
+and character design, without text, signature or watermark. AI-1 builds each
+character description once using the outfit override or default. AI-3 keeps
+the full composition, appends the direction and compacts whitespace. V1 has
+no separate optional detail fields. An overlong prompt fails the whole preflight
+instead of guessing which parts are safe to remove. Prompts are untrusted content
+and have no control over HTTP parameters. The model can disregard instructions.
+
+### Provider boundary
+
+`await ImageProvider.generate(prompt, config)` returns a ProviderResult with
+image bytes, optional reported_neurons and optional request_id. Each injected
+provider invocation represents one submission. Callers own injected clients.
+The built-in adapter reads CLOUDFLARE_ACCOUNT_ID (32 hex characters) and
+CLOUDFLARE_API_TOKEN (nonempty visible ASCII) separately as SecretStr.
+Fake providers need neither. Use CloudflareImageProvider.open() as an async
+context manager for explicit SecretStr credentials.
+
+The adapter sends a Bearer-authenticated POST to
+`https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell`.
+The only JSON keys are prompt and steps. It requires success=true and strictly
+decodes result.image from Base64. TLS verification stays enabled, redirects
+are disabled and the adapter requests identity encoding. An optional CF-Ray
+identifier stays inside the adapter boundary. No verified usage field was found
+in the model schema. Real reported usage remains null until verified.
+
+HTTP bodies are capped at the Base64 length of 8 MiB plus 64 KiB.
+Decoded bytes must be a JPEG of at most 8 MiB, 16 million pixels and 8192
+pixels on either axis. Pillow verifies structure, reopens and loads all pixels.
+PNG, WebP and unsupported data fail without conversion. No resizing or re-encoding.
+
+### ImageGenerationResult
+
+Each object in scenes is a SceneImage. The following example uses illustrative
+sizes and latency. Latency measures the successful provider call, excluding
+backoff, Pillow inspection and storage. Both model_dump() and model_dump_json()
+include computed totals.
+
+```json
+{
+  "story_id": "story_001",
+  "provider": "cloudflare",
+  "model": "@cf/black-forest-labs/flux-1-schnell",
+  "steps": 4,
+  "scenes": [
+    {"scene_order":1,"image_path":"generated_media/story_001/images/scene_01.jpg","width":1024,"height":1024,"format":"JPEG","file_size_bytes":581632,"inference_latency_seconds":2.86,"reported_neurons":null,"outbound_attempts":1},
+    {"scene_order":2,"image_path":"generated_media/story_001/images/scene_02.jpg","width":1024,"height":1024,"format":"JPEG","file_size_bytes":540000,"inference_latency_seconds":2.95,"reported_neurons":null,"outbound_attempts":1},
+    {"scene_order":3,"image_path":"generated_media/story_001/images/scene_03.jpg","width":1024,"height":1024,"format":"JPEG","file_size_bytes":560000,"inference_latency_seconds":2.02,"reported_neurons":null,"outbound_attempts":1}
+  ],
+  "planned_attempts": 6,
+  "estimated_planned_neurons": 1036.8,
+  "estimated_attempted_neurons": 518.4,
+  "unknown_outcomes": 0,
+  "outbound_attempts": 3,
+  "total_reported_neurons": null
+}
+```
+
+The plan is the smaller of the shared limit and scene count times per-scene
+attempts. Fewer slots than scenes fail preflight. Setup failures use a slot
+conservatively. Outbound counts use aiohttp's request-headers-sent trace or a
+received response. Estimates multiply the plan or outbound count by the configured
+estimate. Rejections can cost less. A measured total requires usage for all
+three scenes and no extra outbound requests or unknown outcomes. No account
+balance is inferred. Separate recovery invocations start a new budget.
+
+### Failure behaviour
+
+ImageGenerationError carries category, outbound_attempts and unknown_outcomes.
+The categories are invalid_input, prompt_too_long, invalid_configuration,
+authentication_or_permission, invalid_request, transient, rate_limited,
+quota_exhausted, ambiguous_outcome, invalid_response, invalid_image, storage,
+collision, budget_exhausted and internal. External cancellation propagates.
+
+Retry only pre-submission temporary transport failures or explicit capacity
+and rate rejections. Cloudflare 3036 stops the batch, 3040 permits retry.
+Wait for at least Retry-After (seconds or HTTP date), stopping if it exceeds
+the configured delay cap. Otherwise use exponential backoff with jitter
+from half to all of the capped delay. A possible submission followed by a
+timeout, disconnect or unconfirmed server error stops generation. Malformed
+responses are counted conservatively as unknown. No ambiguous retry switch
+or idempotency guarantee is assumed. Check provider activity before recovery.
+
+Paths use section 4's ID and relative-root rules under the images subdirectory.
+Already published JPEGs survive partial failure. Generate only missing scenes
+with generate_scene_image or choose a fresh ID. See architecture.md for storage,
+privacy, demonstration and planning limitations.

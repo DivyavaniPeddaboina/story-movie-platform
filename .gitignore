@@ -36,3 +36,6 @@ generated_media/
 .voice-*/
 .voice-lock/
 *.mp3.tmp
+.image-*/
+.image-lock/
+**/images/scene_*.jpg
